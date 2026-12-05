@@ -507,7 +507,10 @@
         <div class="soundbox-hero">
           <div style="width:100%; display:flex; justify-content:space-between; align-items:center; flex-wrap:wrap; gap:6px;">
             <span class="section-kicker" style="margin:0;">Kural Counter Soundbox · <span id="activeStoreLabel" style="color:var(--blue);">Lakshmi Stores</span></span>
-            <span id="wakeLockStatus" class="pill">Screen Wake: Off</span>
+            <div style="display:flex; gap:6px; align-items:center; flex-wrap:wrap;">
+              <span id="latencyBadge" class="pill gemini">⚡ Latency: —</span>
+              <span id="wakeLockStatus" class="pill">Screen Wake: Off</span>
+            </div>
           </div>
 
           <div id="orbWrap" class="orb-wrap" onclick="toggleSoundboxPower()" title="Tap to Power On / Off">
@@ -737,6 +740,14 @@
       t.classList.add("show");
       clearTimeout(t._timer);
       t._timer = setTimeout(() => t.classList.remove("show"), 2600);
+    }
+
+    function updateLatencyBadge(ms) {
+      const el = document.getElementById("latencyBadge");
+      if (!el || ms === undefined || ms === null) return;
+      const rounded = Math.max(1, Math.round(ms));
+      const sec = (rounded / 1000).toFixed(2);
+      el.textContent = `⚡ ${rounded} ms (${sec}s)`;
     }
 
     function updatePhoneClock() {
@@ -1031,7 +1042,18 @@
           } else if (msg.type === "output_transcript") {
             document.getElementById("boxEnSub").textContent = `Soundbox: ${msg.text}`;
           } else if (msg.type === "tool_call") {
-            showToast(`SQL Tool: ${msg.tool} (${msg.result?.status || "ok"})`);
+            if (msg.latency_ms !== undefined) {
+              updateLatencyBadge(msg.latency_ms);
+            }
+            if (msg.new_whatsapp_messages && msg.new_whatsapp_messages.length) {
+              msg.new_whatsapp_messages.forEach((m) => pushUniqueWa(m));
+              renderWaMessages();
+            }
+            if (msg.transcript) {
+              document.getElementById("boxSubStatus").textContent = `"${msg.transcript}" → ${msg.tool}`;
+            }
+            document.getElementById("boxEnSub").textContent = msg.soundbox_english ? `EN: ${msg.soundbox_english}` : "";
+            showToast(`Kural: ${msg.tool}${msg.latency_ms ? ` (${msg.latency_ms}ms)` : ""}`);
             if (msg.state) {
               updateKpis(msg.state.summary);
               renderQuickbar(msg.state.customers || []);
@@ -1240,9 +1262,11 @@
       fd.append("weather", document.getElementById("weatherSelect").value);
       fd.append("store_id", activeStoreId);
 
+      const t0 = performance.now();
       try {
         const res = await fetch("/api/voice-audio", { method: "POST", body: fd });
         const data = await res.json();
+        updateLatencyBadge(performance.now() - t0);
         handleVoiceResponse(data);
         flushOfflineQueue();
       } catch {
@@ -1261,6 +1285,7 @@
     async function sendTextUtterance(transcript, langOverride = null, source = "wispr_dictate") {
       if (!transcript || !transcript.trim()) return;
       document.getElementById("boxSubStatus").textContent = `Processing: "${transcript.trim()}"…`;
+      const t0 = performance.now();
       try {
         const res = await fetch("/api/voice-text", {
           method: "POST",
@@ -1279,6 +1304,7 @@
         });
         if (!res.ok) throw new Error("HTTP " + res.status);
         const data = await res.json();
+        updateLatencyBadge(performance.now() - t0);
         handleVoiceResponse(data);
       } catch {
         showToast("Request failed — check Cloud Run logs");

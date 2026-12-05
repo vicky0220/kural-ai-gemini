@@ -253,9 +253,14 @@ UPI_ECHO_PATTERNS: List[str] = [
     r"paytm[\s\-]*(il|par|mein|me).*(perappattadhu|prapt|received)",
     r"received\s+on\s+(google\s*pay|gpay|paytm|phonepe|bharatpe)",
     r"(google\s*pay|gpay|phonepe|bharatpe)\s*(par|mein|il).*(prapt|perappattadhu|received)",
+    r"(google\s*pay|gpay|phonepe|bharatpe)\s+.*received",
     r"rupees?\s+received\s+on",
     r"roobai\s+perappattadhu",
     r"rupay\s+prapt\s+hue",
+    r"ரூபாய்\s*பெறப்பட்டது",
+    r"பெறப்பட்டது",
+    r"रुपये?\s*प्राप्त\s*हुए",
+    r"प्राप्त\s*हुए",
 ]
 
 # Loud background supplier / wholesale phone call indicators
