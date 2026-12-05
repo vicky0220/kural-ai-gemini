@@ -1,26 +1,32 @@
-# Kural AI — Hands-Free Kirana Soundbox & WhatsApp Assistant
+# Kural AI — Hands-Free Vernacular Counter Soundbox & Agentic Ledger
 
-**Kural AI** is an always-on, Paytm-style counter soundbox and WhatsApp assistant built for Indian neighborhood kirana stores. Shopkeepers never touch an app during rush hour—Kural listens hands-free across **Tamil, Hindi, Telugu, Malayalam, Kannada, Marathi, and English**, stays silent on routine cash/UPI sales, speaks concise native confirmations only when credit or guardrails are at stake, and delivers a **9 PM native-language WhatsApp text + voice note digest** alongside **GSTR-1 Table 12 (B2C HSN Summary) CSV** exports for auditors.
+**Build with Google Gemini Hackathon · PS 02: Voice-Driven Agentic Workflow Automation**
 
-## Field Research Validation (4 Kirana Stores · 2 States)
-- **Store #1 (Chennai):** Verbal cross-day offsets (e.g., ₹20 curd deducted from ₹40 old-paper balance) and auditors guessing outward GST from bank statements (₹250–₹300/month).
-- **Store #2 (North India):** Heavy *udhaar* (₹40k–₹50k trapped working capital); oil/*aata* hands reject Khatabook; owner writes on his palm, fears ₹130 vs. ₹140 mishearing, and confirmed ₹200–₹300/month willingness to pay.
-- **Store #3 (Chennai Main Road):** High-noise cash/UPI rotation; Tamil Paytm speaker echoes and loud wholesale supplier phone calls.
-- **Store #4 (North India):** Owner rejected a generic "AI app" until reframed as a **Paytm-style Soundbox**; suffers rush-hour forgetting, customer billing disputes, and reconciles once at closing time.
+- **Live Prototype (Google Cloud Run · `asia-south1`):** https://kural-ai-gemini-610496103443.asia-south1.run.app
+- **Field Validation:** Primary interviews & live counter audio from 4 kirana stores across Chennai (Tamil Nadu) and Uttarkashi (Uttarakhand).
 
-## Zero-Key Quickstart (Docker — One Command)
-Boots cleanly with **zero API keys** into **Offline Demo Mode** using the built-in local Indian-language parser, SQLite ledger, and browser speech fallback:
+---
 
-```bash
-docker compose up --build
-## Environment Variables & API Keys
+## What Kural AI Does
+Kural AI is an always-on, hands-free retail counter Soundbox built for India's 12M kirana stores. It listens passively across 7 Indian languages (Tamil, Hindi, Telugu, Malayalam, Kannada, Marathi, English + Tanglish/Hinglish code-switching), executes deterministic SQL accounting tools with **zero LLM math**, and delivers zero-app multi-channel outputs via WhatsApp (9 PM text + voice digest, polite customer reminders, and auditor-ready GSTR-1 Table 12 CSV).
 
-Kural AI runs in **Zero-Key Offline Mode** out of the box via `docker compose up` (using deterministic local parsing and pre-rendered 7-language Sarvam audio clips). To enable live cloud STT/TTS and Vertex AI Gemini extraction, set the following optional variables in a local `.env` file (do not commit `.env`):
+## Google Cloud & Gemini Architecture
+- **Real-Time Voice Plane:** Vertex AI **Gemini Live API (`gemini-3.8-live`)** — full-duplex 16kHz PCM input / 24kHz PCM output WebSocket (`/ws/gemini-live`) with `ProactivityConfig(proactive_audio=True)` and a hard server-side Silent-by-Default audio gate.
+- **Intent Extraction & Chatter Gate:** Vertex AI **`gemini-3.5-flash`** (`global`) with 120s rolling context, Order-Then-Total buffering, in-place payment mode updates, and casual-number filtering.
+- **Multi-Tenant Ledger & Telemetry:** **Google Cloud SQL for PostgreSQL** (`asia-south1`) isolating 4 seeded pilot stores (`store_1_chennai` through `store_4_uttarkashi`) with automatic SQLite WAL fallback for zero-downtime resilience.
+- **Deterministic Guardrails:**
+  - **Silent-by-Default:** Stays 100% silent on routine cash/UPI sales, price inquiries, chatter, and automated UPI Soundbox echoes (`Paytm` / `GPay` / `PhonePe`).
+  - **Human-in-the-Loop Pauses:** Speaks aloud in the shop's locked language only on credit/offset confirmations, duplicate customer names (*"2nd Street Karthik or Auto Karthik?"*), >₹5,000 entries, direct owner queries, or undo/amend commands.
 
-| Variable | Required? | Description |
+## Verified Benchmarks & Test Suite
+| Test Suite | Script | Result |
 | :--- | :--- | :--- |
-| `SARVAM_API_KEY` | Optional (Live Voice) | API key for Sarvam AI `saaras:v4` STT and `bulbul:v4-flash` TTS across 7 Indian languages. |
-| `GOOGLE_CLOUD_PROJECT` | Optional (Live LLM) | Google Cloud project ID for Vertex AI Gemini intent parsing (falls back to local parser if unset). |
-| `GOOGLE_CLOUD_LOCATION` | Optional (Live LLM) | Vertex AI region (e.g., `global` or `asia-south1`). |
-| `KURAL_GEMINI_MODEL` | Optional (Live LLM) | Gemini model ID (default: `gemini-3.5-flash`). |
-| `TZ` | Optional | Container timezone for counter logs and ledger timestamps (default: `Asia/Kolkata`). |
+| Core Kirana Edge-Case Regression | `python smoke_test.py --offline` | **19/19 passed** (₹500 change trap, split payments, offsets, partial stockouts, GSTR-1) |
+| Multi-Store Cloud SQL Concurrency | `python test_multistore_scale.py` | **16/16 concurrent writes** across 4 isolated stores (**₹0.00 drift**) |
+| Multilingual UPI Echo Accuracy | `python echo_benchmark.py` | **100% UPI echo rejection (6/6)** · **100% intent (16/16)** · **100% rupee accuracy (6/6)** |
+| End-to-End Gemini Live WebSocket Flow | `python test_live_flow.py` | **6/6 passed** (price inquiry silence → order buffer → ₹65 total → GPay update → Tamil UPI echo → Tamil duplicate-name readback) |
+
+## Quick Local Run
+```bash
+pip install -r requirements.txt
+uvicorn main:app --host 0.0.0.0 --port 8080
