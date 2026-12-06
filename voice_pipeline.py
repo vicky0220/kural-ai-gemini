@@ -1,15 +1,17 @@
 """
 Kural AI — Multi-Provider Voice & Domain Reasoning Pipeline
-- STT: Sarvam AI `saaras:v4` (codemix + 50 Kirana keyterms, all major Indian languages)
+- Live Counter Audio: Vertex AI `gemini-3.8-live` (via gemini_live.py)
 - Reasoning / Chatter Gate: Vertex AI `gemini-3.5-flash` (global) with 120s context buffer
-- TTS: Sarvam AI `bulbul:v4-flash` (natural Indian-language Soundbox & WhatsApp voice notes)
-- Fallback: 100% zero-key local Python parser with English judge summaries
+- WhatsApp Voice Notes TTS: Vertex AI Gemini TTS (`gemini-3.8-flash-tts` / `gemini-2.5-flash-tts`)
+- Fallback: 100% zero-key local Python parser + pre-rendered native WAV clips
 """
 import base64
+import io
 import json
 import os
 import re
 import time
+import wave
 from typing import Dict, List, Optional, Tuple
 
 from dotenv import load_dotenv
@@ -84,8 +86,8 @@ def get_provider_status() -> Dict:
 
 def transcribe_audio(audio_bytes: bytes, filename: str = "clip.wav", language_code: Optional[str] = None) -> Tuple[str, str, str]:
     """
-    Transcribe audio bytes using Sarvam saaras:v4 (codemix + Kirana keyterms).
-    Auto-detects all 10 major Indian languages. Saves last clip to data/last_mic_clip.wav.
+    Legacy VAD-clip STT fallback (Sarvam saaras:v4).
+    Primary live counter audio runs natively on Vertex AI `gemini-3.8-live` via /ws/gemini-live.
     """
     client = _get_sarvam_client()
     if not client:
@@ -135,7 +137,7 @@ _OFFLINE_DIGEST_BY_LANG = {
 
 
 def _load_offline_clip_b64(text: str, language_code: str = "ta-IN") -> Optional[str]:
-    """Serve pre-rendered Sarvam demo audio in zero-key Offline Mode."""
+    """Serve pre-rendered native audio in zero-key Offline Mode or as TTS fallback."""
     filename = None
     for keyword, fname in _OFFLINE_AUDIO_RULES:
         if keyword in text:
@@ -152,29 +154,58 @@ def _load_offline_clip_b64(text: str, language_code: str = "ta-IN") -> Optional[
         return base64.b64encode(f.read()).decode("ascii")
 
 
+def _pcm24k_to_wav_b64(pcm_bytes: bytes, sample_rate: int = 24000) -> str:
+    buf = io.BytesIO()
+    with wave.open(buf, "wb") as wf:
+        wf.setnchannels(1)
+        wf.setsampwidth(2)
+        wf.setframerate(sample_rate)
+        wf.writeframes(pcm_bytes)
+    return base64.b64encode(buf.getvalue()).decode("ascii")
+
+
 def synthesize_speech_b64(text: str, language_code: str = "ta-IN") -> Optional[str]:
-    """Generate native Indian-language audio via Sarvam bulbul:v4-flash (with pre-rendered offline clips)."""
+    """Generate native Indian-language audio via Vertex AI Gemini TTS (zero Sarvam cost) with offline WAV fallback."""
     cleaned = (text or "").strip()
     if not cleaned:
         return None
-    client = _get_sarvam_client()
-    if not client:
-        return _load_offline_clip_b64(cleaned, language_code)
 
-    lang = language_code if language_code in SUPPORTED_LANGS else "en-IN"
-    try:
-        resp = client.text_to_speech.convert(
-            text=cleaned[:480],
-            language_code=lang,
-            model="bulbul:v4-flash",
-            pace=1.05,
-        )
-        audios = getattr(resp, "audios", None)
-        if audios and len(audios) > 0:
-            return audios[0]
-    except Exception as e:
-        print(f"[Kural] Sarvam TTS error: {e}")
-    return None
+    # 1. Primary: Vertex AI Gemini TTS (tries 3.8 Flash TTS, then 2.5 Flash TTS)
+    v_client = _get_vertex_client()
+    if v_client:
+        from google.genai import types
+
+        candidates = [
+            os.getenv("KURAL_GEMINI_TTS_MODEL", "gemini-3.8-flash-tts"),
+            "gemini-2.5-flash-tts",
+        ]
+        for tts_model in dict.fromkeys(candidates):
+            try:
+                resp = v_client.models.generate_content(
+                    model=tts_model,
+                    contents=cleaned[:480],
+                    config=types.GenerateContentConfig(
+                        response_modalities=["AUDIO"],
+                        speech_config=types.SpeechConfig(
+                            voice_config=types.VoiceConfig(
+                                prebuilt_voice_config=types.PrebuiltVoiceConfig(voice_name="Aoede")
+                            )
+                        ),
+                    ),
+                )
+                parts = resp.candidates[0].content.parts if getattr(resp, "candidates", None) else []
+                for p in parts:
+                    inline = getattr(p, "inline_data", None)
+                    if inline and inline.data:
+                        mime = (getattr(inline, "mime_type", "") or "").lower()
+                        if "wav" in mime:
+                            return base64.b64encode(inline.data).decode("ascii")
+                        return _pcm24k_to_wav_b64(inline.data, sample_rate=24000)
+            except Exception as e:
+                print(f"[Kural] Gemini TTS ({tts_model}) skipped: {e}")
+
+    # 2. Fallback: Pre-rendered native WAV clip (never fails, ₹0 cost)
+    return _load_offline_clip_b64(cleaned, language_code)
 
 
 def detect_language_hint(text: str, default_lang: str = "ta-IN") -> str:
@@ -372,7 +403,6 @@ def _extract_customer(text: str) -> str:
         if name in lowered:
             return "Auto Karthik" if name == "auto karthik" else name.title()
 
-    # Dynamic name capture for new customers in offline mode (e.g., "Vignesh 20 rupees milk udhaar")
     stopwords = {
         "kural", "oru", "one", "two", "do", "ok", "okay", "hey", "hello", "anna", "akka", "amma",
         "today", "how", "much", "total", "motham", "send", "undo", "not", "make", "only", "please",
@@ -400,7 +430,6 @@ def _offline_parse(transcript: str, recent_context: List[Dict], default_lang: st
     lowered = text.lower()
     lang = detect_language_hint(text, default_lang)
 
-    # 1. Undo last entry
     if any(k in lowered for k in ["undo", "cancel last", "delete last", "radd", "neekku"]):
         return {
             "language": lang, "provider": "offline-parser",
@@ -408,7 +437,6 @@ def _offline_parse(transcript: str, recent_context: List[Dict], default_lang: st
             "events": [{"intent": "UNDO_LAST", "confidence": 0.98}],
         }
 
-    # 2. Export GST to auditor
     if any(k in lowered for k in ["gst", "gstr", "auditor", "tax sheet"]):
         return {
             "language": lang, "provider": "offline-parser",
@@ -416,7 +444,6 @@ def _offline_parse(transcript: str, recent_context: List[Dict], default_lang: st
             "events": [{"intent": "EXPORT_GST", "confidence": 0.98}],
         }
 
-    # 2b. Owner live query: today's sales / udhaar summary
     if any(k in lowered for k in ["sales", "bikri", "விற்பனை", "evlo aachu", "kitna hua", "today total", "summary"]):
         return {
             "language": lang, "provider": "offline-parser",
@@ -424,7 +451,6 @@ def _offline_parse(transcript: str, recent_context: List[Dict], default_lang: st
             "events": [{"intent": "QUERY_SUMMARY", "confidence": 0.96}],
         }
 
-    # 2c. Owner live query: specific customer's balance
     if any(k in lowered for k in ["baaki", "பாக்கி", "balance", "owes", "kitna udhaar"]) and _extract_customer(text):
         cust = _extract_customer(text)
         return {
@@ -433,7 +459,6 @@ def _offline_parse(transcript: str, recent_context: List[Dict], default_lang: st
             "events": [{"intent": "QUERY_CUSTOMER_BALANCE", "customer_name": cust, "confidence": 0.95}],
         }
 
-    # 3. Cross-clip price correction ("not 45, 75 rupees" / "change to 75")
     if re.search(r"\b(not|illa|nahi)\s+\d+.*\b\d+", lowered) or any(k in lowered for k in ["update to", "change to", "correct to"]):
         nums = _extract_amounts(lowered)
         if nums:
@@ -443,7 +468,6 @@ def _offline_parse(transcript: str, recent_context: List[Dict], default_lang: st
                 "events": [{"intent": "AMEND_LAST", "new_amount": nums[-1], "amount": nums[-1], "confidence": 0.95}],
             }
 
-    # 4. Return / Torn packet refund ("phat gaya", "damaged", "return", "refund")
     if any(k in lowered for k in ["phat gaya", "damaged", "leaked", "return", "refund", "wapas", "thiruppi"]):
         nums = _extract_amounts(lowered)
         sku = kb.find_sku(lowered) or kb.get_sku_by_id("MISC_ITEM")
@@ -463,7 +487,6 @@ def _offline_parse(transcript: str, recent_context: List[Dict], default_lang: st
             }],
         }
 
-    # 5. Pure price inquiry ("Vengayam evlo? 40 rupees kilo")
     if any(k in lowered for k in ["evlo", "kitna", "kaise diya", "what price", "how much"]) and not any(
         k in lowered for k in ["gpay", "upi", "cash", "udhaar", "udhar", "credit", "paid", "kudunga", "dedo", "gave"]
     ):
@@ -473,14 +496,12 @@ def _offline_parse(transcript: str, recent_context: List[Dict], default_lang: st
             "events": [{"intent": "PRICE_INQUIRY", "confidence": 0.94}],
         }
 
-    # 6. Partial stockout, Brand substitution, or True Lost Sale
     stockout_cue = any(k in lowered for k in ["illai", "illa", "இல்ல", "stock kaali", "kaali", "nahi hai", "out of stock", "no stock", "ledu"])
     if stockout_cue:
         nums = _extract_amounts(lowered)
         raw_nums = [float(x) for x in re.findall(r"\b\d+(?:\.\d+)?\b", lowered)]
         sku_hit = kb.find_sku(lowered)
 
-        # Partial stockout (e.g., "4 packet illa, 2 dhaan irukku, total ₹60")
         if sku_hit and len(raw_nums) >= 3 and any(k in lowered for k in ["only", "dhaan", "mattum", "sirf", "available"]):
             asked_qty, sold_qty, sold_amt = raw_nums[0], raw_nums[1], raw_nums[-1]
             missed_qty = max(1.0, asked_qty - sold_qty)
@@ -526,7 +547,6 @@ def _offline_parse(transcript: str, recent_context: List[Dict], default_lang: st
             }],
         }
 
-    # 7. Cross-day verbal offset (e.g., Lakshmi curd vs ₹40 old paper)
     if any(k in lowered for k in ["old paper", "adjust", "offset", "kazhichu", "pichla"]):
         sku = kb.find_sku(lowered) or kb.get_sku_by_id("CURD_500")
         nums = _extract_amounts(lowered)
@@ -543,7 +563,6 @@ def _offline_parse(transcript: str, recent_context: List[Dict], default_lang: st
             }],
         }
 
-    # 8. Udhaar repaid
     if any(k in lowered for k in ["repaid", "paid back", "udhaar diya", "kadan thiruppi", "settled"]):
         nums = _extract_amounts(lowered)
         if nums:
@@ -560,7 +579,6 @@ def _offline_parse(transcript: str, recent_context: List[Dict], default_lang: st
                 }],
             }
 
-    # 9. ₹500 Note / Change trap
     if any(k in lowered for k in ["500 note", "balance eduthuko", "change", "baaki"]):
         nums = _extract_amounts(lowered)
         sku = kb.find_sku(lowered) or kb.get_sku_by_id("MISC_ITEM")
@@ -577,7 +595,6 @@ def _offline_parse(transcript: str, recent_context: List[Dict], default_lang: st
                 }],
             }
 
-    # 10. Split payment ("total 200, 120 GPay, 80 udhaar")
     if any(k in lowered for k in ["udhaar", "udhar", "credit", "kanakku"]) and any(
         u in lowered for u in ["gpay", "upi", "paytm", "phonepe", "cash"]
     ):
@@ -600,7 +617,6 @@ def _offline_parse(transcript: str, recent_context: List[Dict], default_lang: st
                 }],
             }
 
-    # 10b. Payment-mode follow-up for a recently committed SALE ("Okay நான் GPay பண்ணிடுறேன்")
     sku = kb.find_sku(lowered)
     customer = _extract_customer(text)
     nums = _extract_amounts(lowered)
@@ -618,7 +634,6 @@ def _offline_parse(transcript: str, recent_context: List[Dict], default_lang: st
                 "events": [{"intent": "PAYMENT_MODE_UPDATE", "payment_mode": mode, "confidence": 0.95}],
             }
 
-    # 11. Order-Listing vs. Credit/Sale (never invent prices for unpriced item lists!)
     is_total_cue = any(k in lowered for k in ["total", "motham", "மொத்தம்", "कुल", "aachu", "ஆச்சு"])
     has_currency_cue = bool(
         re.search(r"(?:₹|\brs\.?\b|rupee|rupay|roobai|ரூபாய்|रुप)", lowered)
@@ -665,7 +680,6 @@ def _offline_parse(transcript: str, recent_context: List[Dict], default_lang: st
             }],
         }
 
-    # 12. Default: Casual Chatter
     return {
         "language": lang, "provider": "offline-parser",
         "english_transcript": "Casual counter conversation (ignored).",

@@ -479,7 +479,7 @@
         <option value="store_1_chennai">🏪 Lakshmi Stores (Chennai)</option>
         <option value="store_2_uttarkashi">🏪 Himalaya Kirana (Uttarkashi)</option>
         <option value="store_3_chennai_main">🏪 Murugan Mart (Chennai Main Rd)</option>
-        <option value="store_4_uttarkashi">🏪 Ganga General Store (Uttarkashi)</option>
+        <option value="store_4_uttarkashi">🏪 Ganga General Store (Dehradun)</option>
       </select>
       <select id="langSelect" title="Shop Language">
         <option value="ta-IN">தமிழ் · Tamil / Tanglish</option>
@@ -713,7 +713,7 @@
     let mediaStream = null;
     let audioCtx = null;
     let processorNode = null;
-    let noiseFloor = 0.015;
+    let noiseFloor = 0.020;
     let isCalibrating = false;
     let isCapturingSpeech = false;
     let speechBuffers = [];
@@ -731,8 +731,27 @@
     let liveNextPlayTime = 0;
     let liveActiveSources = [];
 
+    // Cost-safety circuit breakers (silence gate + 3m idle auto-shutoff + tab-hide pause)
+    let liveLastSpeechMs = 0;
+    let vadLastSpeechMs = 0;
+    let vadConsecutiveErrors = 0;
+    const IDLE_SHUTOFF_MS = 180000;
+
     let waFixActive = false;
     let waFixBuffers = [];
+
+    window.addEventListener("beforeunload", () => {
+      if (geminiLiveOn) stopGeminiLive();
+      if (soundboxOn) stopSoundbox();
+    });
+
+    document.addEventListener("visibilitychange", () => {
+      if (document.hidden && (geminiLiveOn || soundboxOn)) {
+        if (geminiLiveOn) stopGeminiLive();
+        if (soundboxOn) stopSoundbox();
+        showToast("Mic auto-paused while tab is in background (cost guard)");
+      }
+    });
 
     function showToast(msg) {
       const t = document.getElementById("toast");
@@ -954,7 +973,7 @@
       `;
     }
 
-    // ---- GEMINI LIVE API (Bidirectional 16kHz -> 24kHz PCM + Proactive Audio) ----
+    // ---- GEMINI LIVE API (Bidirectional 16kHz -> 24kHz PCM + Proactive Audio + Silence Gate) ----
     async function toggleGeminiLive() {
       if (geminiLiveOn) stopGeminiLive();
       else await startGeminiLive();
@@ -1011,6 +1030,7 @@
           const source = liveInputCtx.createMediaStreamSource(liveStream);
           liveProcessor = liveInputCtx.createScriptProcessor(4096, 1, 1);
           const ratio = liveInputCtx.sampleRate / 16000;
+          liveLastSpeechMs = Date.now();
 
           liveProcessor.onaudioprocess = (e) => {
             if (!geminiLiveOn || !liveWs || liveWs.readyState !== WebSocket.OPEN) return;
@@ -1019,6 +1039,16 @@
             for (let i = 0; i < input.length; i++) sum += input[i] * input[i];
             const rms = Math.sqrt(sum / input.length);
             document.getElementById("micMeter").style.width = `${Math.min(100, Math.round(rms * 650))}%`;
+
+            const now = Date.now();
+            if (rms > 0.018) liveLastSpeechMs = now;
+            if (now - liveLastSpeechMs > IDLE_SHUTOFF_MS) {
+              stopGeminiLive();
+              showToast("Gemini Live auto-stopped after 3m idle (cost guard)");
+              return;
+            }
+            // Client-side silence gate: transmit speech + 1.8s tail only (0 tokens during silence)
+            if (now - liveLastSpeechMs > 1800) return;
 
             const outLen = Math.floor(input.length / ratio);
             const pcm = new Int16Array(outLen);
@@ -1127,6 +1157,7 @@
 
         soundboxOn = true;
         isCalibrating = true;
+        vadConsecutiveErrors = 0;
         const calibSamples = [];
         const calibStart = Date.now();
 
@@ -1158,7 +1189,8 @@
             calibSamples.push(rms);
             if (Date.now() - calibStart >= 1500) {
               const avg = calibSamples.reduce((a, b) => a + b, 0) / Math.max(1, calibSamples.length);
-              noiseFloor = Math.max(0.012, Math.min(0.08, avg * 2.4 + 0.008));
+              noiseFloor = Math.max(0.020, Math.min(0.08, avg * 2.5 + 0.010));
+              vadLastSpeechMs = Date.now();
               isCalibrating = false;
               setOrbState("listening", "Listening Hands-Free", `Ambient floor locked (${(noiseFloor * 100).toFixed(1)}%). Speak naturally.`);
             }
@@ -1167,6 +1199,7 @@
 
           const now = Date.now();
           if (rms > noiseFloor) {
+            vadLastSpeechMs = now;
             if (!isCapturingSpeech) {
               isCapturingSpeech = true;
               speechBuffers = [];
@@ -1191,6 +1224,10 @@
                 setOrbState("listening", "Listening Hands-Free", "Ignored brief noise (<1.1s).");
               }
             }
+          } else if (vadLastSpeechMs && (now - vadLastSpeechMs > IDLE_SHUTOFF_MS)) {
+            stopSoundbox();
+            showToast("VAD Box auto-stopped after 3m idle (cost guard)");
+            return;
           }
         };
 
@@ -1266,6 +1303,17 @@
       try {
         const res = await fetch("/api/voice-audio", { method: "POST", body: fd });
         const data = await res.json();
+        const prov = String(data.provider || data.stt_provider || data.note || "");
+        if (prov.includes("error") || prov.includes("offline_no_key") || prov.includes("sarvam_error")) {
+          vadConsecutiveErrors += 1;
+          if (vadConsecutiveErrors >= 2) {
+            stopSoundbox();
+            showToast("VAD Box stopped: STT unavailable. Use Gemini Live (3.8).");
+            return;
+          }
+        } else {
+          vadConsecutiveErrors = 0;
+        }
         updateLatencyBadge(performance.now() - t0);
         handleVoiceResponse(data);
         flushOfflineQueue();

@@ -6,7 +6,7 @@ Kural AI — Gemini Live API Audio Bridge -> Deterministic main.process_transcri
   WhatsApp alerts, and strict Tamil/Hindi language lock) work identically.
 - Hard server-side audio gate: drops all unprompted Gemini chatter; unlocks 24kHz playback ONLY
   when main.process_transcript() returns a non-empty soundbox_text.
-- Emits per-turn latency_ms to the UI for live workflow visibility.
+- Server-side 5-minute idle timeout cost guard + per-turn latency_ms emission.
 """
 
 import asyncio
@@ -212,7 +212,16 @@ async def handle_gemini_live_ws(
             async def browser_to_gemini():
                 try:
                     while True:
-                        msg = await ws.receive()
+                        try:
+                            msg = await asyncio.wait_for(ws.receive(), timeout=300.0)
+                        except asyncio.TimeoutError:
+                            await ws.send_json({
+                                "type": "live_error",
+                                "error": "Session auto-closed after 5m idle (cost guard).",
+                                "model": GEMINI_LIVE_MODEL,
+                            })
+                            return
+
                         if msg.get("bytes"):
                             if awaiting_readback:
                                 continue  # Mic echo lock while Soundbox speaks
